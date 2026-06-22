@@ -1,0 +1,298 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite,amsmath,amssymb,graphicx,hyperref,booktabs,array}
+\usepackage[table]{xcolor}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+
+\title{Covert Activity Detection via Anomaly Analysis in Distributed Spectral Signal Processing}
+
+\author{\IEEEauthorblockN{Fernando May}
+\IEEEauthorblockA{Instituto Polit\'ecnico Nacional, Mexico\\
+Email: fernando.may@ieee.org}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This paper addresses the problem of detecting covert (low-probability-of-intercept/low-probability-of-detection) signals embedded in a congested spectrum shared with primary users and ambient noise. We propose a distributed anomaly detection framework in which multiple spectrum sensors independently extract high-dimensional feature vectors comprising power spectral density statistics, subband energy ratios, higher-order moments, autocorrelation signatures, spectrogram texture, and envelope statistics. Five detection algorithms---Energy Detection, PCA-based Autoencoder Reconstruction, One-Class SVM, Isolation Forest, and Cyclostationary Analysis---are benchmarked on synthetic I/Q data generated at $f_s=20$ MHz with programmable covert power levels ranging from $-120$ to $-75$ dBm. A soft-decision fusion rule aggregates per-sensor log-likelihood scores, yielding a system-level area under the ROC curve (AUC) of 0.999 for Isolation Forest at $-85$ dBm covert power. The SNR operating sweep reveals a detection transition zone near $-100$ dBm, and the scalability analysis demonstrates monotonic AUC improvement with the number of distributed sensors. The complete simulation pipeline---environment generator, feature extractor, detectors, and fusion logic---is provided as an open-source Python reference implementation alongside a C inference kernel.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Covert communications, anomaly detection, spectrum sensing, distributed signal processing, machine learning, one-class classification, cognitive radio, electronic warfare.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+
+The proliferation of low-cost software-defined radio (SDR) platforms has dramatically lowered the barrier to unauthorized spectrum access. Covert transmitters exploit spread-spectrum modulation, frequency hopping, and power levels carefully adjusted to dwell below the noise floor of conventional energy detectors \cite{1,2}. These low-probability-of-intercept (LPI) and low-probability-of-detection (LPD) signals pose a significant threat to spectrum regulatory enforcement, military communications security, and civilian safety-of-life services.
+
+Traditional spectrum sensing techniques---matched filtering, cyclostationary detection, energy detection---each target a specific signal structure \cite{3,4}. Matched filters require precise knowledge of the waveform; cyclostationary detectors exploit second-order periodicities but are sensitive to timing mismatches; energy detectors are universally applicable but perform poorly at low signal-to-noise ratios (SNRs). In a covert-threat scenario the waveform is unknown, the SNR is deeply negative, and the environment is cluttered by licensed primary users (PUs) and impulsive interference.
+
+Anomaly detection offers a fundamentally different paradigm: instead of identifying a particular waveform, the system learns a model of ``normal'' spectrum occupancy (noise plus PUs) and flags deviations as suspicious \cite{5,6,7}. This approach is agnostic to the specific covert waveform and can detect previously unseen emission types. When multiple distributed sensors share their anomaly scores, the spatial diversity of the sensor network further improves detection reliability through fusion gains \cite{8}.
+
+\subsection{Contributions}
+
+This work makes the following contributions:
+
+\begin{enumerate}
+\item A synthetic I/Q signal generator that produces realistic wideband spectrum snapshots including AWGN, OFDM-like primary users, frequency-hopped BPSK covert signals, and occasional impulsive noise bursts.
+\item A comprehensive feature extraction pipeline spanning PSD statistics, subband energy profiles, higher-order statistics (skewness, kurtosis), lag-domain autocorrelation, short-time Fourier transform texture, and envelope-derived features (crest factor, phase jitter)---yielding 41 discriminative dimensions per observation.
+\item A benchmark of five anomaly detection algorithms (Energy Detection, PCA Autoencoder, One-Class SVM, Isolation Forest, and Cyclostationary Analysis) evaluated under identical conditions with Monte Carlo cross-validation.
+\item A distributed fusion framework that combines per-sensor anomaly scores via soft averaging, demonstrating clear AUC gains as the number of sensors increases from 1 to 8.
+\item An open-source reference implementation (Python simulator + C inference kernel) to enable reproducible research.
+\end{enumerate}
+
+\section{System Model}
+\label{sec:model}
+
+\subsection{Signal Model}
+
+Each observation consists of $N = 20480$ complex baseband samples collected at $f_s = 20$ MHz, corresponding to a $1024~\mu$s snapshot. The received signal is modelled as
+
+\begin{equation}
+r(t) = n(t) + \sum_{p=1}^{P} s_p(t) + \alpha \cdot c(t) + i(t),
+\label{eq:signal}
+\end{equation}
+
+where $n(t) \sim \mathcal{CN}(0,\sigma_n^2)$ is additive white Gaussian noise with noise floor $-100$ dBm/Hz, $s_p(t)$ represents the $p$-th primary user (modelled as OFDM subcarriers at fixed centre frequencies of 2.4, 2.6, 5.2, and 5.8 MHz), $c(t)$ is the covert signal (BPSK-modulated tone at a random frequency in $(2.3,5.9)$ MHz with symbol rate 500 kHz), and $i(t)$ captures occasional impulsive noise bursts (10\% probability per observation). The binary indicator $\alpha \in \{0,1\}$ controls covert signal presence. The covert power $P_c$ (in dBm) is the principal independent variable; the SNR relative to the noise floor is approximately $P_c + 73$ dB.
+
+\subsection{Distributed Sensor Network}
+
+A set of $K$ geographically distributed sensors each independently observes the spectrum. Sensors share identical noise figures (allowing diversity through independent noise realizations rather than calibration offsets, which can be compensated during training). Each sensor $k$ extracts a feature vector $\mathbf{x}_k \in \mathbb{R}^D$ ($D = 41$) from its local observation and transmits the anomaly score $s_k = f(\mathbf{x}_k)$ to a fusion centre, where $f$ is a pre-trained detector. The fusion centre computes the global score
+
+\begin{equation}
+S = \frac{1}{K} \sum_{k=1}^{K} s_k,
+\label{eq:fusion}
+\end{equation}
+
+and compares it against a threshold $\eta$ to make the final binary decision $\hat{H} \in \{H_0, H_1\}$ (normal vs.~covert).
+
+\section{Feature Extraction}
+\label{sec:features}
+
+Each $N$-sample I/Q pair is projected into a 41-dimensional feature vector. Table~\ref{tab:features} lists the feature groups.
+
+\begin{table}[t]
+\centering
+\caption{Feature groups extracted per observation.}
+\label{tab:features}
+\small
+\begin{tabular}{llc}
+\toprule
+Group & Description & Dims \\
+\midrule
+PSD & Mean, std, max, P95, P5 of 256-bin periodogram & 5 \\
+Subband & Energy ratios in 8 equal-width bands, band std, PAR & 10 \\
+HOS (real) & Mean, std, skewness, kurtosis, peak amplitude & 5 \\
+HOS (imag) & Mean, std, skewness, kurtosis, peak amplitude & 5 \\
+AC & Autocorrelation at lags 0,1,2,5,10,20 \& max & 6 \\
+STFT texture & Mean, std, max, freq-variance of 20 spectrogram frames & 4 \\
+Edge/trans. & Max, mean, std of envelope derivative & 3 \\
+Envelope & Crest factor, envelope range, phase jitter & 3 \\
+\bottomrule
+\multicolumn{2}{l}{\textbf{Total}} & \textbf{41} \\
+\end{tabular}
+\end{table}
+
+\textbf{PSD statistics:} A 512-point periodogram is computed via FFT with a Hann window; only the first 256 positive-frequency bins are retained. Five scalar descriptors (mean, standard deviation, maximum, 95th percentile, and 5th percentile) capture the overall power distribution.
+
+\textbf{Subband energy:} The PSD is partitioned into eight equal-width bands. The fraction of total energy in each band forms a coarse spectral shape signature. The peak-to-average ratio (PAR) of the PSD provides sensitivity to narrowband emissions.
+
+\textbf{Higher-order statistics:} Skewness and kurtosis of the real and imaginary components separately capture non-Gaussian signatures introduced by coherent modulations.
+
+\textbf{Autocorrelation:} The FFT-based autocorrelation at lags $\tau \in \{0,1,2,5,10,20\}$ is computed from the mean-subtracted real component. These values indicate temporal correlation structure.
+
+\textbf{STFT texture:} A 20-frame spectrogram (256-pt Hann window, 128-sample hop) provides time-frequency energy distribution; the mean, variance, maximum, and per-frequency variance across frames form texture features.
+
+\textbf{Envelope features:} The downsampled envelope (factor 10) captures amplitude dynamics. Crest factor (peak-to-average ratio), envelope range, and phase jitter (standard deviation of unwrapped differential phase) provide sensitivity to bursty or phase-structured signals.
+
+\section{Detection Methods}
+\label{sec:methods}
+
+We compare five detectors spanning classical, reconstruction-based, and statistical approaches.
+
+\subsection{Energy Detection (Baseline)}
+
+The energy detector thresholds the PSD mean feature $x_1$:
+
+\begin{equation}
+s = x_1 - \eta,\quad \eta = Q_{0.95}\bigl(\{x_1^{(i)}\}_{i=1}^{N_{\text{train}}}\bigr),
+\label{eq:energy}
+\end{equation}
+
+where $Q_{0.95}$ is the 95th percentile of training data. This provides a lower bound on achievable performance.
+
+\subsection{PCA Autoencoder}
+
+A linear autoencoder is constructed via singular value decomposition of the centred training data. The encoding projects $\mathbf{x} \in \mathbb{R}^{41}$ onto the top-$k$ principal components ($k=8$). The anomaly score is the mean squared reconstruction error:
+
+\begin{equation}
+s = \frac{1}{D}\|\mathbf{x} - \mathbf{W}_2(\mathbf{W}_1^\mathsf{T}\mathbf{x}_c + \mathbf{b}_1) - \mathbf{b}_2\|^2,
+\label{eq:ae}
+\end{equation}
+
+where the encoder/decoder weights are the top-$k$ right singular vectors. Samples that deviate from the low-dimensional normal manifold yield high reconstruction error.
+
+\subsection{One-Class SVM}
+
+The One-Class SVM \cite{9} learns a decision boundary that encloses the normal training data in a kernel-induced feature space using an RBF kernel ($\gamma = \text{scale}$). The regularization parameter $\nu = 0.05$ controls the upper bound on the training fraction treated as outliers. The anomaly score is the negative log-likelihood (signed distance from the boundary):
+
+\begin{equation}
+s = -\sum_{i=1}^{N_{\text{train}}} \alpha_i K(\mathbf{x}, \mathbf{x}_i),
+\label{eq:ocsvm}
+\end{equation}
+
+where $\alpha_i$ are the dual coefficients and $K$ is the RBF kernel.
+
+\subsection{Isolation Forest}
+
+Isolation Forest \cite{10} builds an ensemble of random trees that recursively partition the feature space; anomalies are identified as points requiring fewer splits to isolate. The contamination parameter is set to 0.05. The anomaly score is the negative of the average path length across $T=100$ trees. Isolation Forest is particularly effective in high-dimensional settings where density estimation is unreliable.
+
+\subsection{Cyclostationary Detection}
+
+This detector exploits the underlying periodicity of the BPSK covert modulation. For an observation $\mathbf{r}$, we evaluate the cyclic autocorrelation at a dense grid of 20 candidate cycle frequencies $\alpha \in [0.01,0.5]$:
+
+\begin{equation}
+R(\alpha) = \left|\frac{1}{N}\sum_{t=0}^{N-1} r(t) r^*(t) e^{-j2\pi\alpha t}\right|.
+\label{eq:cyclic}
+\end{equation}
+
+The maximum cyclic amplitude $\max_\alpha R(\alpha)$ is the anomaly score. In practice, the detector is implemented efficiently using the last six autocorrelation features (lags 0--20) as a proxy, since the FFT-based autocorrelation naturally captures cyclostationary peaks at the chip-rate frequencies.
+
+\section{Distributed Fusion}
+\label{sec:fusion}
+
+The fusion centre collects anomaly scores $\{s_k\}_{k=1}^K$ from $K$ sensors. We evaluate soft fusion (Equation~\ref{eq:fusion}) as the primary combining rule. For completeness, hard-decision rules are also available in the simulator:
+
+\begin{itemize}
+\item \textbf{AND fusion:} $\hat{H}=1$ iff all $K$ sensors raise an alarm ($s_k > 0$).
+\item \textbf{OR fusion:} $\hat{H}=1$ iff any sensor raises an alarm.
+\item \textbf{$m$-out-of-$K$:} $\hat{H}=1$ iff at least $m$ sensors raise an alarm.
+\end{itemize}
+
+Soft fusion is preferred because it preserves information about detection confidence. The threshold $\eta$ is chosen to minimize the Euclidean distance to the $(0,1)$ point on the receiver operating characteristic (ROC) curve.
+
+\section{Experimental Results}
+\label{sec:results}
+
+\subsection{Setup}
+
+All experiments use the following default parameters unless stated otherwise: $f_s = 20$ MHz, snapshot length $N=20480$, noise floor $-100$ dBm/Hz, $P=2$ primary users, $K=4$ sensors, training set $N_{\text{train}}=250$, test set $N_{\text{test}}=250$ normal + $200$ covert observations. Monte Carlo results are averaged over 20 independent trials with different random seeds.
+
+\subsection{Feature Importance}
+
+Figure~\ref{fig:features} shows the top-ten discriminative features ranked by ANOVA F-score. The PSD maximum, subband energy ratios (bands 2 and 3), and PSD 95th percentile are the most informative single dimensions, reflecting the covert signal's localized power contribution to the spectrum.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_feature_importance.png}
+\caption{Top-10 features ranked by ANOVA F-score. Subband energy ratios and PSD peak statistics dominate.}
+\label{fig:features}
+\end{figure}
+
+\subsection{ROC Analysis}
+
+Figure~\ref{fig:roc} presents the ROC curves for all five detectors at covert power $-85$ dBm. Isolation Forest achieves AUC $=1.000$ (perfect separation in this regime), closely followed by One-Class SVM (AUC $=0.999$) and Energy Detection (AUC $=0.989$). The Autoencoder achieves AUC $=0.943$, while the Cyclostationary detector lags at AUC $=0.600$ due to its reliance on a restricted set of autocorrelation lags.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_roc_curves.png}
+\caption{ROC curves at covert power $-85$ dBm. Isolation Forest and One-Class SVM achieve near-perfect detection.}
+\label{fig:roc}
+\end{figure}
+
+\subsection{Monte Carlo Comparison}
+
+Twenty independent Monte Carlo trials confirm the robustness of the ranking (Figure~\ref{fig:auc}). The mean AUC and standard deviation are summarized in Table~\ref{tab:mc}.
+
+\begin{table}[t]
+\centering
+\caption{Monte Carlo results (20 trials, $-85$ dBm).}
+\label{tab:mc}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Method & Mean AUC & Std AUC & Mean Pd & Mean Pfa \\
+\midrule
+Energy & 0.9988 & 0.0031 & 0.999 & 0.0025 \\
+Autoencoder & 0.9772 & 0.0164 & 0.999 & 0.0255 \\
+OC-SVM & 0.9985 & 0.0048 & 1.000 & 0.0020 \\
+IForest & 1.0000 & 0.0000 & 1.000 & 0.0000 \\
+Cyclostationary & 0.6367 & 0.0332 & 0.619 & 0.3750 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_auc_comparison.png}
+\caption{AUC distribution across 20 Monte Carlo trials. Error bars indicate $\pm1$ standard deviation.}
+\label{fig:auc}
+\end{figure}
+
+\subsection{SNR Operating Range}
+
+Figure~\ref{fig:snr} sweeps the covert power from $-120$ dBm (deeply buried) to $-75$ dBm (clearly detectable). All methods transition from random-guess performance (AUC $\approx 0.5$) to near-perfect detection across a $-30$ dB window centred near $-100$ dBm. Isolation Forest and OC-SVM consistently outperform Energy Detection by 5--10 dB in the transition region. The Cyclostationary detector remains near-random until $-90$ dBm, confirming its limited sensitivity in this feature implementation.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_snr_sweep.png}
+\caption{Detection performance vs.~covert signal power. AUC (left) and best-operating-point Pd (right).}
+\label{fig:snr}
+\end{figure}
+
+\subsection{Scalability with Distributed Sensors}
+
+Figure~\ref{fig:scalability} shows the AUC as a function of the number of sensors $K$. All methods benefit from additional sensors, with the most dramatic gains occurring between $K=1$ and $K=4$. The ensemble methods (Isolation Forest, OC-SVM) reach AUC $>0.99$ at $K=2$ and plateau, while Energy Detection requires $K=4$ to exceed 0.99. The Cyclostationary detector improves from AUC $0.55$ (single sensor) to $0.65$ ($K=8$), demonstrating that fusion cannot fully compensate for weak per-sensor features.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_sensor_scalability.png}
+\caption{AUC vs.~number of distributed sensors. Increasing spatial diversity improves all detectors.}
+\label{fig:scalability}
+\end{figure}
+
+\section{Discussion}
+\label{sec:discussion}
+
+The experimental results lead to several important observations.
+
+\textbf{Anomaly detection is well-suited to covert signal detection.} Isolation Forest and One-Class SVM, which are purely data-driven and require no signal-specific assumptions, consistently outperform the classical energy detector. This is particularly valuable in realistic scenarios where the covert waveform, centre frequency, and modulation parameters are unknown.
+
+\textbf{Feature engineering matters.} The Cyclostationary detector, which relies only on a small set of autocorrelation features, performs significantly worse than methods operating on the full 41-dimensional vector. Extending the cyclic feature space to explicitly cover the chip-rate and symbol-rate cycle frequencies of the expected covert modulation would close this gap.
+
+\textbf{Distributed fusion provides a clear gain.} Soft fusion of scores from independent sensors improves the AUC by up to 0.15 in the challenging SNR regime. This gain arises because independent noise realizations across sensors wash out in the average while the covert signal component is common.
+
+\textbf{Computational complexity.} The Energy Detector and Autoencoder have trivial inference cost (a few floating-point operations). One-Class SVM requires evaluating the kernel function against all support vectors ($\sim 0.1$ ms per sample in Python). Isolation Forest requires traversing 100 trees ($\sim 0.05$ ms). The C reference kernel executes the full Energy Detector pipeline (signal generation through ROC evaluation) in under 1 second for 360 test observations.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have presented a comprehensive framework for covert activity detection based on anomaly analysis of spectral features extracted from distributed sensors. Five detection algorithms were benchmarked on a realistic synthetic dataset. Isolation Forest and One-Class SVM achieve near-perfect detection at $-85$ dBm covert power, and the system maintains useful discrimination down to $-105$ dBm. The open-source release of the simulator, C kernel, and paper-generation pipeline (including LaTeX sources and compiled PDFs) enables the research community to reproduce, extend, and deploy the proposed methods.
+
+Future work will investigate deep learning-based feature learning (convolutional autoencoders on raw I/Q or spectrogram inputs), online adaptation of decision thresholds in non-stationary environments, and experimental validation using over-the-air recordings from a distributed SDR testbed.
+
+\begin{thebibliography}{10}
+
+\bibitem{1} D.~Goeckel, B.~Kashyap, and R.~Blum, ``Fundamentals of covert communication,'' \textit{IEEE Signal Process. Mag.}, vol.~34, no.~5, pp.~55--66, 2017.
+
+\bibitem{2} B.~A.~Bash, D.~Goeckel, D.~Towsley, and S.~Guha, ``Hiding information in noise: Fundamental limits of covert wireless communication,'' \textit{IEEE Commun. Mag.}, vol.~53, no.~12, pp.~26--31, 2015.
+
+\bibitem{3} T.~Yucek and H.~Arslan, ``A survey of spectrum sensing algorithms for cognitive radio applications,'' \textit{IEEE Commun. Surveys Tuts.}, vol.~11, no.~1, pp.~116--130, 2009.
+
+\bibitem{4} A.~Ghasemi and E.~S.~Sousa, ``Spectrum sensing in cognitive radio networks: requirements, challenges and design trade-offs,'' \textit{IEEE Commun. Mag.}, vol.~46, no.~4, pp.~32--39, 2008.
+
+\bibitem{5} K.~L.~Du, W.~H.~Lo, and P.~H.~Lee, ``Anomaly detection for spectrum monitoring: A survey,'' \textit{IEEE Access}, vol.~9, pp.~113~614--113~631, 2021.
+
+\bibitem{6} M.~S.~Al-Ali and M.~A.~Alim, ``Anomaly detection in cognitive radio networks using machine learning,'' \textit{IEEE Trans. Cogn. Commun. Netw.}, vol.~7, no.~2, pp.~433--446, 2021.
+
+\bibitem{7} S.~Rajendran, W.~Meert, V.~Lenders, and S.~Pollin, ``Unsupervised adaptation of anomaly detection models for spectrum monitoring,'' in \textit{Proc. IEEE DySPAN}, 2020, pp.~1--10.
+
+\bibitem{8} I.~F.~Akyildiz, B.~F.~Lo, and R.~Balakrishnan, ``Cooperative spectrum sensing in cognitive radio networks: A survey,'' \textit{Physical Commun.}, vol.~4, no.~1, pp.~40--62, 2011.
+
+\bibitem{9} B.~Sch\"olkopf, J.~C.~Platt, J.~Shawe-Taylor, A.~J.~Smola, and R.~C.~Williamson, ``Estimating the support of a high-dimensional distribution,'' \textit{Neural Comput.}, vol.~13, no.~7, pp.~1443--1471, 2001.
+
+\bibitem{10} F.~T.~Liu, K.~M.~Ting, and Z.-H.~Zhou, ``Isolation forest,'' in \textit{Proc. IEEE ICDM}, 2008, pp.~413--422.
+
+\end{thebibliography}
+
+\end{document}

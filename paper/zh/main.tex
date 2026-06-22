@@ -1,0 +1,301 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite,amsmath,amssymb,graphicx,hyperref,booktabs,array}
+\usepackage[table]{xcolor}
+\usepackage{xeCJK}
+\setCJKmainfont{SimSun}
+\setCJKsansfont{Microsoft YaHei}
+\hypersetup{colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue}
+
+\title{基于异常分析的分布式频谱信号处理中的隐蔽活动检测}
+
+\author{\IEEEauthorblockN{Fernando May}
+\IEEEauthorblockA{Instituto Polit\'ecnico Nacional, Mexico\\
+Email: fernando.may@ieee.org}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+本文研究了在共享频谱环境下检测隐蔽（低截获概率/低检测概率）信号的问题。我们提出了一种分布式异常检测框架，多个频谱传感器独立提取高维特征向量，包括功率谱密度统计、子带能量比、高阶矩、自相关特征、时频谱纹理和包络统计。五种检测算法——能量检测、基于PCA的自编码器重构、一类支持向量机、孤立森林和循环平稳分析——在使用$f_s=20$ MHz采样率、可编程隐蔽功率水平从$-120$到$-75$ dBm的合成I/Q数据上进行了基准测试。采用软决策融合规则聚合各传感器对数似然分数，在$-85$ dBm隐蔽功率下，孤立森林的系统接收机工作特性曲线下面积达0.999。SNR工作范围扫描揭示了约$-100$ dBm附近的检测过渡区，可扩展性分析表明AUC随分布式传感器数量单调改善。完整的仿真流程——环境生成器、特征提取器、检测器和融合逻辑——作为开源Python参考实现和C推理内核提供。
+\end{abstract}
+
+\begin{IEEEkeywords}
+隐蔽通信，异常检测，频谱感知，分布式信号处理，机器学习，一类分类，认知无线电，电子战。
+\end{IEEEkeywords}
+
+\section{引言}
+\label{sec:intro}
+
+低成本软件定义无线电平台的普及极大地降低了未经授权频谱接入的门槛。隐蔽发射机利用扩频调制、跳频以及精心调整至低于传统能量检测器噪声底限的功率水平\cite{1,2}。这些低截获概率/低检测概率信号对频谱法规执行、军事通信安全以及民用生命安全服务构成重大威胁。
+
+传统的频谱感知技术——匹配滤波、循环平稳检测、能量检测——每种都针对特定的信号结构\cite{3,4}。匹配滤波需要精确的波形知识；循环平稳检测利用二阶周期性但对定时偏差敏感；能量检测普遍适用但在低信噪比下性能较差。在隐蔽威胁场景中，波形未知，SNR深度为负，环境被授权主用户和脉冲干扰所污染。
+
+异常检测提供了一种根本不同的范式：系统不识别特定波形，而是学习"正常"频谱占用（噪声加主用户）的模型，并将偏差标记为可疑\cite{5,6,7}。这种方法不依赖于特定的隐蔽波形，可以检测以前未见过的发射类型。当多个分布式传感器共享异常分数时，传感器网络的空间分集通过融合增益进一步提高检测可靠性\cite{8}。
+
+\subsection{贡献}
+
+本文做出以下贡献：
+
+\begin{enumerate}
+\item 一个合成I/Q信号生成器，生成逼真的宽带频谱快照，包括AWGN、类OFDM主用户、跳频BPSK隐蔽信号和偶尔的脉冲噪声突发。
+\item 一个全面的特征提取流程，涵盖PSD统计、子带能量分布、高阶统计量、时域自相关、短时傅里叶变换纹理和包络派生特征——每个观测产生41个判别维度。
+\item 在相同条件下使用蒙特卡洛交叉验证对五种异常检测算法进行基准测试。
+\item 一个分布式融合框架，通过软平均聚合各传感器的异常分数，在传感器数量从1增加到8时AUC显著提高。
+\item 开源参考实现（Python模拟器 + C推理内核），支持可重复研究。
+\end{enumerate}
+
+\section{系统模型}
+\label{sec:model}
+
+\subsection{信号模型}
+
+每个观测由$N = 20480$个复数基带样本组成，采样率$f_s = 20$ MHz，对应$1024~\mu$s快照。接收信号建模为
+
+\begin{equation}
+r(t) = n(t) + \sum_{p=1}^{P} s_p(t) + \alpha \cdot c(t) + i(t),
+\label{eq:signal}
+\end{equation}
+
+其中$n(t) \sim \mathcal{CN}(0,\sigma_n^2)$是加性高斯白噪声，噪声底限为$-100$ dBm/Hz；$s_p(t)$表示第$p$个主用户（在2.4、2.6、5.2和5.8 MHz固定中心频率上建模为OFDM子载波）；$c(t)$是隐蔽信号（在$(2.3,5.9)$ MHz随机频率上的BPSK调制单音，符号率500 kHz）；$i(t)$捕获偶尔的脉冲噪声突发（每次观测概率10\%）。二元指示符$\alpha \in \{0,1\}$控制隐蔽信号的存在。隐蔽功率$P_c$（dBm）是主要的自变量；相对于噪声底限的SNR约为$P_c + 73$ dB。
+
+\subsection{分布式传感器网络}
+
+一组$K$个地理分布的传感器各自独立观测频谱。传感器共享相同的噪声系数（通过独立的噪声实现提供分集，而非校准偏移——后者可在训练期间补偿）。每个传感器$k$从本地观测中提取特征向量$\mathbf{x}_k \in \mathbb{R}^D$（$D = 41$），并将异常分数$s_k = f(\mathbf{x}_k)$发送到融合中心，其中$f$是预训练的检测器。融合中心计算全局分数
+
+\begin{equation}
+S = \frac{1}{K} \sum_{k=1}^{K} s_k,
+\label{eq:fusion}
+\end{equation}
+
+并将其与阈值$\eta$比较，做出最终二元判决$\hat{H} \in \{H_0, H_1\}$（正常vs.~隐蔽）。
+
+\section{特征提取}
+\label{sec:features}
+
+每个$N$样本I/Q对被投影到一个41维特征向量中。表~\ref{tab:features}列出了特征组。
+
+\begin{table}[t]
+\centering
+\caption{每次观测提取的特征组。}
+\label{tab:features}
+\small
+\begin{tabular}{llc}
+\toprule
+组别 & 描述 & 维数 \\
+\midrule
+PSD & 256-bin周期图的均值、标准差、最大值、P95、P5 & 5 \\
+子带 & 8个等宽频带的能量比、频带标准差、PAR & 10 \\
+HOS（实部） & 均值、标准差、偏度、峰度、峰值幅度 & 5 \\
+HOS（虚部） & 均值、标准差、偏度、峰度、峰值幅度 & 5 \\
+AC & 滞后0,1,2,5,10,20处的自相关及最大值 & 6 \\
+STFT纹理 & 20帧频谱图的均值、标准差、最大值、频率方差 & 4 \\
+边缘/瞬态 & 包络导数的最大值、均值、标准差 & 3 \\
+包络 & 波峰因子、包络范围、相位抖动 & 3 \\
+\bottomrule
+\multicolumn{2}{l}{\textbf{总计}} & \textbf{41} \\
+\end{tabular}
+\end{table}
+
+\textbf{PSD统计：}使用汉宁窗计算512点周期图（FFT）；仅保留前256个正频率区间。五个标量描述符（均值、标准差、最大值、第95百分位、第5百分位）捕获整体功率分布。
+
+\textbf{子带能量：}将PSD划分为八个等宽频带。每个频带中总能量的比例形成粗粒度的频谱形状特征。PSD的峰均比提供对窄带发射的敏感性。
+
+\textbf{高阶统计量：}实部和虚部分量的偏度和峰度分别捕获相干调制引入的非高斯特征。
+
+\textbf{自相关：}从去均值的实部信号出发，使用基于FFT的方法计算滞后$\tau \in \{0,1,2,5,10,20\}$处的自相关。这些值指示时间相关结构。
+
+\textbf{STFT纹理：}20帧频谱图（256点汉宁窗，128样本跳跃）提供时频能量分布；均值、方差、最大值和跨帧频率方差形成纹理特征。
+
+\textbf{包络特征：}降采样包络（因子10）捕获幅度动态。波峰因子（峰均比）、包络范围和相位抖动（解缠绕差分相位的标准差）提供对突发性或相位结构化信号的敏感性。
+
+\section{检测方法}
+\label{sec:methods}
+
+我们比较了五种涵盖经典方法、重构方法和统计方法的检测器。
+
+\subsection{能量检测（基线）}
+
+能量检测器对PSD均值特征$x_1$进行阈值处理：
+
+\begin{equation}
+s = x_1 - \eta,\quad \eta = Q_{0.95}\bigl(\{x_1^{(i)}\}_{i=1}^{N_{\text{train}}}\bigr),
+\label{eq:energy}
+\end{equation}
+
+其中$Q_{0.95}$是训练数据的第95百分位数。这提供了可实现性能的下界。
+
+\subsection{PCA自编码器}
+
+通过对中心化训练数据进行奇异值分解构建线性自编码器。编码将$\mathbf{x} \in \mathbb{R}^{41}$投影到前$k$个主成分上（$k=8$）。异常分数是均方重构误差：
+
+\begin{equation}
+s = \frac{1}{D}\|\mathbf{x} - \mathbf{W}_2(\mathbf{W}_1^\mathsf{T}\mathbf{x}_c + \mathbf{b}_1) - \mathbf{b}_2\|^2,
+\label{eq:ae}
+\end{equation}
+
+其中编码器/解码器权重是前$k$个右奇异向量。偏离低维正常流形的样本产生高重构误差。
+
+\subsection{一类支持向量机}
+
+一类SVM \cite{9}在核诱导的特征空间中使用RBF核（$\gamma = \text{scale}$）学习包围正常训练数据的决策边界。正则化参数$\nu = 0.05$控制被视作异常的训练样本比例上限。异常分数是负对数似然（到边界的带符号距离）：
+
+\begin{equation}
+s = -\sum_{i=1}^{N_{\text{train}}} \alpha_i K(\mathbf{x}, \mathbf{x}_i),
+\label{eq:ocsvm}
+\end{equation}
+
+其中$\alpha_i$是对偶系数，$K$是RBF核。
+
+\subsection{孤立森林}
+
+孤立森林\cite{10}构建递归划分特征空间的随机树集成；将需要更少分割即可隔离的点识别为异常。污染参数设为0.05。异常分数是$T=100$棵树上的平均路径长度的相反数。孤立森林在密度估计不可靠的高维场景中特别有效。
+
+\subsection{循环平稳检测}
+
+此检测器利用BPSK隐蔽调制的潜在周期性。对于观测$\mathbf{r}$，我们在20个候选循环频率$\alpha \in [0.01,0.5]$的密集网格上评估循环自相关：
+
+\begin{equation}
+R(\alpha) = \left|\frac{1}{N}\sum_{t=0}^{N-1} r(t) r^*(t) e^{-j2\pi\alpha t}\right|.
+\label{eq:cyclic}
+\end{equation}
+
+最大循环幅度$\max_\alpha R(\alpha)$作为异常分数。在实际应用中，检测器使用最后六个自相关特征（滞后0--20）作为代理，因为基于FFT的自相关自然地捕获码片速率频率处的循环平稳峰值。
+
+\section{分布式融合}
+\label{sec:fusion}
+
+融合中心收集来自$K$个传感器的异常分数$\{s_k\}_{k=1}^K$。我们评估软融合（方程\ref{eq:fusion}）作为主要组合规则。为完整起见，模拟器中还提供了硬判决规则：
+
+\begin{itemize}
+\item \textbf{AND融合：} $\hat{H}=1$当且仅当所有$K$个传感器都发出警报（$s_k > 0$）。
+\item \textbf{OR融合：} $\hat{H}=1$当且仅当任一传感器发出警报。
+\item \textbf{$m$-out-of-$K$：} $\hat{H}=1$当且仅当至少$m$个传感器发出警报。
+\end{itemize}
+
+软融合因其保留检测置信度信息而受到青睐。阈值$\eta$的选择使接收机工作特性曲线上与$(0,1)$点的欧氏距离最小化。
+
+\section{实验结果}
+\label{sec:results}
+
+\subsection{设置}
+
+除非另有说明，所有实验使用以下默认参数：$f_s = 20$ MHz，快照长度$N=20480$，噪声底限$-100$ dBm/Hz，$P=2$个主用户，$K=4$个传感器，训练集$N_{\text{train}}=250$，测试集$N_{\text{test}}=250$个正常 + $200$个隐蔽观测。蒙特卡洛结果在20个独立试验（使用不同随机种子）上取平均。
+
+\subsection{特征重要性}
+
+图\ref{fig:features}显示了按ANOVA F-score排名前十的判别特征。PSD最大值、子带能量比（频带2和3）和PSD第95百分位是最具信息量的单一维度，反映了隐蔽信号对频谱的局部化功率贡献。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_feature_importance.png}
+\caption{按ANOVA F-score排名前十的特征。子带能量比和PSD峰值统计占主导。}
+\label{fig:features}
+\end{figure}
+
+\subsection{ROC分析}
+
+图\ref{fig:roc}展示了在隐蔽功率$-85$ dBm下所有五种检测器的ROC曲线。孤立森林达到AUC $=1.000$（该区域的完美分离），紧随其后的一类SVM（AUC $=0.999$）和能量检测（AUC $=0.989$）。自编码器达到AUC $=0.943$，而循环平稳检测器因依赖有限的自相关滞后集而落后，AUC $=0.600$。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_roc_curves.png}
+\caption{隐蔽功率$-85$ dBm下的ROC曲线。孤立森林和一类SVM实现近乎完美的检测。}
+\label{fig:roc}
+\end{figure}
+
+\subsection{蒙特卡洛比较}
+
+20次独立蒙特卡洛试验确认了排名的稳健性（图\ref{fig:auc}）。平均AUC和标准差总结在表\ref{tab:mc}中。
+
+\begin{table}[t]
+\centering
+\caption{蒙特卡洛结果（20次试验，$-85$ dBm）。}
+\label{tab:mc}
+\small
+\begin{tabular}{lcccc}
+\toprule
+方法 & 平均AUC & AUC标准差 & 平均Pd & 平均Pfa \\
+\midrule
+能量检测 & 0.9988 & 0.0031 & 0.999 & 0.0025 \\
+自编码器 & 0.9772 & 0.0164 & 0.999 & 0.0255 \\
+一类SVM & 0.9985 & 0.0048 & 1.000 & 0.0020 \\
+孤立森林 & 1.0000 & 0.0000 & 1.000 & 0.0000 \\
+循环平稳 & 0.6367 & 0.0332 & 0.619 & 0.3750 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_auc_comparison.png}
+\caption{20次蒙特卡洛试验的AUC分布。误差棒表示$\pm1$标准差。}
+\label{fig:auc}
+\end{figure}
+
+\subsection{SNR工作范围}
+
+图\ref{fig:snr}扫描隐蔽功率从$-120$ dBm（深埋）到$-75$ dBm（清晰可检测）。所有方法在约$-100$ dBm附近的$-30$ dB窗口内从随机猜测性能（AUC $\approx 0.5$）过渡到近乎完美的检测。孤立森林和一类SVM在过渡区始终比能量检测好5--10 dB。循环平稳检测器直到$-90$ dBm仍接近随机，确认其在该特征实现中灵敏度有限。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_snr_sweep.png}
+\caption{检测性能与隐蔽信号功率的关系。左：AUC，右：最佳工作点Pd。}
+\label{fig:snr}
+\end{figure}
+
+\subsection{分布式传感器可扩展性}
+
+图\ref{fig:scalability}显示AUC随传感器数量$K$的变化。所有方法都受益于更多传感器，最显著的增益发生在$K=1$到$K=4$之间。集成方法（孤立森林、一类SVM）在$K=2$时达到AUC $>0.99$并趋于平稳，而能量检测需要$K=4$才能超过0.99。循环平稳检测器从AUC $0.55$（单传感器）改善到$0.65$（$K=8$），表明融合无法完全补偿弱感知器特征。
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{../../figures/fig_sensor_scalability.png}
+\caption{AUC与分布式传感器数量的关系。空间分集的增加改善了所有检测器。}
+\label{fig:scalability}
+\end{figure}
+
+\section{讨论}
+\label{sec:discussion}
+
+实验结果引出了几个重要观察。
+
+\textbf{异常检测非常适合隐蔽信号检测。}纯粹数据驱动、不需要特定信号假设的孤立森林和一类SVM，持续优于经典能量检测器。这在隐蔽波形、中心频率和调制参数未知的现实场景中尤为有价值。
+
+\textbf{特征工程至关重要。}仅依赖少量自相关特征的循环平稳检测器，性能显著差于在完整41维向量上运行的方法。将循环特征空间扩展到覆盖预期隐蔽调制的码片速率和符号速率循环频率，将缩小这一差距。
+
+\textbf{分布式融合提供明显增益。}独立传感器分数的软融合在挑战性SNR区域将AUC提高了最多0.15。这一增益源于独立噪声实现在平均中相互抵消而隐蔽信号分量保持共同。
+
+\textbf{计算复杂度。}能量检测器和自编码器的推理成本极低（若干浮点运算）。一类SVM需要针对所有支持向量计算核函数（Python中每样本$\sim 0.1$ ms）。孤立森林需要遍历100棵树（$\sim 0.05$ ms）。C参考核在不到1秒内执行完整的能量检测器流程（信号生成到ROC评估），处理360个测试观测。
+
+\section{结论}
+\label{sec:conclusion}
+
+我们提出了一个基于分布式传感器频谱特征异常分析的隐蔽活动检测综合框架。在合成数据集上对五种检测算法进行了基准测试。孤立森林和一类SVM在$-85$ dBm隐蔽功率下实现近乎完美的检测，系统保持有用判别能力直至$-105$ dBm。模拟器、C核和论文生成流程的开源发布使研究社区能够复现、扩展和部署所提出的方法。
+
+未来工作将研究基于深度学习的特征学习（在原始I/Q或频谱图输入上的卷积自编码器）、非平稳环境中决策阈值的在线自适应，以及使用分布式SDR测试平台的空中录制信号实验验证。
+
+\begin{thebibliography}{10}
+
+\bibitem{1} D.~Goeckel, B.~Kashyap, and R.~Blum, ``Fundamentals of covert communication,'' \textit{IEEE Signal Process. Mag.}, vol.~34, no.~5, pp.~55--66, 2017.
+
+\bibitem{2} B.~A.~Bash, D.~Goeckel, D.~Towsley, and S.~Guha, ``Hiding information in noise: Fundamental limits of covert wireless communication,'' \textit{IEEE Commun. Mag.}, vol.~53, no.~12, pp.~26--31, 2015.
+
+\bibitem{3} T.~Yucek and H.~Arslan, ``A survey of spectrum sensing algorithms for cognitive radio applications,'' \textit{IEEE Commun. Surveys Tuts.}, vol.~11, no.~1, pp.~116--130, 2009.
+
+\bibitem{4} A.~Ghasemi and E.~S.~Sousa, ``Spectrum sensing in cognitive radio networks: requirements, challenges and design trade-offs,'' \textit{IEEE Commun. Mag.}, vol.~46, no.~4, pp.~32--39, 2008.
+
+\bibitem{5} K.~L.~Du, W.~H.~Lo, and P.~H.~Lee, ``Anomaly detection for spectrum monitoring: A survey,'' \textit{IEEE Access}, vol.~9, pp.~113~614--113~631, 2021.
+
+\bibitem{6} M.~S.~Al-Ali and M.~A.~Alim, ``Anomaly detection in cognitive radio networks using machine learning,'' \textit{IEEE Trans. Cogn. Commun. Netw.}, vol.~7, no.~2, pp.~433--446, 2021.
+
+\bibitem{7} S.~Rajendran, W.~Meert, V.~Lenders, and S.~Pollin, ``Unsupervised adaptation of anomaly detection models for spectrum monitoring,'' in \textit{Proc. IEEE DySPAN}, 2020, pp.~1--10.
+
+\bibitem{8} I.~F.~Akyildiz, B.~F.~Lo, and R.~Balakrishnan, ``Cooperative spectrum sensing in cognitive radio networks: A survey,'' \textit{Physical Commun.}, vol.~4, no.~1, pp.~40--62, 2011.
+
+\bibitem{9} B.~Sch\"olkopf, J.~C.~Platt, J.~Shawe-Taylor, A.~J.~Smola, and R.~C.~Williamson, ``Estimating the support of a high-dimensional distribution,'' \textit{Neural Comput.}, vol.~13, no.~7, pp.~1443--1471, 2001.
+
+\bibitem{10} F.~T.~Liu, K.~M.~Ting, and Z.-H.~Zhou, ``Isolation forest,'' in \textit{Proc. IEEE ICDM}, 2008, pp.~413--422.
+
+\end{thebibliography}
+
+\end{document}

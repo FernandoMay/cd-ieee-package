@@ -1,0 +1,119 @@
+\documentclass{beamer}
+\usetheme{Madrid}
+\usecolortheme{whale}
+\usepackage{amsmath,amssymb,graphicx,booktabs,hyperref}
+\usepackage{xeCJK}
+\setCJKmainfont{SimSun}
+\hypertarget{slide1}{}
+\hypersetup{colorlinks=true,linkcolor=blue,urlcolor=blue}
+
+\title{基于异常分析的分布式频谱信号处理中的隐蔽活动检测}
+\author{Fernando May}
+\institute{Instituto Polit\'ecnico Nacional, Mexico}
+\date{}
+
+\begin{document}
+
+\begin{frame}
+\titlepage
+\end{frame}
+
+\begin{frame}{研究动机}
+\begin{itemize}
+\item LPI/LPD信号（扩频、跳频）可隐藏于噪声底限之下
+\item 传统频谱感知需要波形先验知识
+\item 异常检测：学习"正常"频谱，标记偏离
+\item 分布式传感器提供空间分集以改善检测
+\end{itemize}
+\end{frame}
+
+\begin{frame}{系统模型}
+$$r(t) = n(t) + \sum s_p(t) + \alpha\!\cdot\!c(t) + i(t)$$
+\begin{itemize}
+\item $n(t)$: AWGN（$-$100 dBm/Hz）
+\item $s_p(t)$: 主用户（2.4, 2.6, 5.2, 5.8 MHz）
+\item $c(t)$: 隐蔽BPSK（500 kHz，随机频率2.3--5.9 MHz）
+\item $i(t)$: 脉冲噪声（10\%概率）
+\item $K$个分布式传感器，独立噪声实现
+\item 融合：$S = \frac{1}{K}\sum_{k=1}^{K} s_k$
+\end{itemize}
+\end{frame}
+
+\begin{frame}{特征提取（41维）}
+\begin{table}
+\small
+\begin{tabular}{llc}
+\toprule
+组别 & 描述 & 维数 \\
+\midrule
+PSD & 均值、标准差、最大值、P95、P5 & 5 \\
+子带 & 8频带能量比、PAR & 10 \\
+HOS（实/虚部） & 偏度、峰度、峰值 & 10 \\
+自相关 & 滞后0,1,2,5,10,20及最大值 & 6 \\
+STFT纹理 & 20帧频谱图统计 & 4 \\
+包络 & 波峰因子、范围、相位抖动 & 3 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\end{frame}
+
+\begin{frame}{检测方法}
+\begin{itemize}
+\item \textbf{能量检测}：PSD均值阈值（第95百分位）
+\item \textbf{PCA自编码器}：前8个主成分重构误差
+\item \textbf{一类SVM}：RBF核，$\nu=0.05$
+\item \textbf{孤立森林}：100棵树，污染率0.05
+\item \textbf{循环平稳}：20个循环频率处的最大循环自相关
+\end{itemize}
+\end{frame}
+
+\begin{frame}{ROC曲线（隐蔽功率$-$85 dBm）}
+\centering
+\includegraphics[width=0.85\textwidth]{../../figures/fig_roc_curves.png}
+\end{frame}
+
+\begin{frame}{蒙特卡洛对比（20次试验）}
+\centering
+\includegraphics[width=0.85\textwidth]{../../figures/fig_auc_comparison.png}
+\begin{table}
+\small
+\begin{tabular}{lcccc}
+\toprule
+方法 & AUC & 标准差 & Pd & Pfa \\
+\midrule
+能量检测 & 0.999 & 0.003 & 0.999 & 0.003 \\
+自编码器 & 0.977 & 0.016 & 0.999 & 0.026 \\
+一类SVM & 0.999 & 0.005 & 1.000 & 0.002 \\
+孤立森林 & 1.000 & 0.000 & 1.000 & 0.000 \\
+循环平稳 & 0.637 & 0.033 & 0.619 & 0.375 \\
+\bottomrule
+\end{tabular}
+\end{table}
+\end{frame}
+
+\begin{frame}{SNR工作范围}
+\centering
+\includegraphics[width=0.85\textwidth]{../../figures/fig_snr_sweep.png}
+\end{frame}
+
+\begin{frame}{分布式传感器可扩展性}
+\centering
+\includegraphics[width=0.85\textwidth]{../../figures/fig_sensor_scalability.png}
+\end{frame}
+
+\begin{frame}{特征重要性}
+\centering
+\includegraphics[width=0.85\textwidth]{../../figures/fig_feature_importance.png}
+\end{frame}
+
+\begin{frame}{关键结论}
+\begin{itemize}
+\item 异常检测与波形无关，非常适合隐蔽威胁
+\item 孤立森林和一类SVM在$-$85 dBm下AUC $>0.998$
+\item 集成方法可检测至$-$105 dBm
+\item 分布式融合提供显著AUC增益（挑战性SNR下$+0.15$）
+\item 开源发布：Python模拟器 + C内核 + 完整论文流程
+\end{itemize}
+\end{frame}
+
+\end{document}
